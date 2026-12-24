@@ -6,6 +6,7 @@ A cross-platform Android client for streaming PC audio to your phone.
 
 - **Foreground Service**: Prevents Android from killing the app when screen off or in background
 - **Wake Lock**: Keeps CPU alive during audio streaming
+- **Wi-Fi Lock**: Requests a high-performance Wi-Fi connection while connected or reconnecting
 - **Real-time Audio**: Uses AudioTrack for low-latency PCM audio playback
 - **WebSocket Protocol**: Compatible with the Rust server (`audio-relay-rs`)
 - **Material Design 3**: Modern UI with audio visualizer
@@ -45,6 +46,11 @@ APK output: `app/build/outputs/apk/debug/app-debug.apk`
 4. Tap **Connect**
 
 5. The app runs as a foreground service — you can switch apps or lock the screen
+
+The Wi-Fi lock can increase battery use and is released when streaming stops.
+On Android 14 and later, high-performance locks are replaced by low-latency
+locks, which are not active with the screen off. Device-specific power-saving
+policies may also limit the lock, so it cannot guarantee a Wi-Fi connection.
 
 ## Architecture
 
