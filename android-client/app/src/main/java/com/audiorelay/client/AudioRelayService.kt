@@ -8,6 +8,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.wifi.WifiManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
@@ -28,11 +29,12 @@ class AudioRelayService : Service() {
     private var audioTrack: AudioTrack? = null
     private var webSocket: WebSocket? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val isRunning = AtomicBoolean(false)
-    private var shouldReconnect = false
+    @Volatile private var shouldReconnect = false
     private var connectHost = ""
     private var connectPort = 8080
     private var pingJob: Job? = null
@@ -72,13 +74,15 @@ class AudioRelayService : Service() {
         return START_STICKY
     }
 
+    @Synchronized
     fun connect(host: String, port: Int) {
-        if (isRunning.get()) return
+        if (!shouldReconnect || isRunning.get()) return
 
         connectHost = host
         connectPort = port
         isRunning.set(true)
         acquireWakeLock()
+        acquireWifiLock()
         registerNetworkCallback()
 
         val client = OkHttpClient.Builder()
@@ -96,14 +100,11 @@ class AudioRelayService : Service() {
 
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                Log.d(TAG, "WebSocket connected")
-                sendHello(webSocket)
-                updateNotification(getString(R.string.connected_waiting))
-                updateState(ServiceState.CONNECTED)
-                startPingJob()
+                handleOpen(webSocket)
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (!isCurrentSocket(webSocket)) return
                 try {
                     handleMessage(text)
                 } catch (e: Exception) {
@@ -112,6 +113,7 @@ class AudioRelayService : Service() {
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: okio.ByteString) {
+                if (!isCurrentSocket(webSocket)) return
                 try {
                     handleBinaryMessage(bytes)
                 } catch (e: Exception) {
@@ -122,19 +124,35 @@ class AudioRelayService : Service() {
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 Log.d(TAG, "WebSocket closing: $code $reason")
                 webSocket.close(1000, null)
-                handleDisconnect()
+                handleDisconnect(webSocket)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 Log.d(TAG, "WebSocket closed: $code $reason")
-                handleDisconnect()
+                handleDisconnect(webSocket)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 Log.e(TAG, "WebSocket failure: ${t.message}")
-                handleDisconnect()
+                handleDisconnect(webSocket)
             }
         })
+    }
+
+    @Synchronized
+    private fun isCurrentSocket(socket: WebSocket): Boolean = webSocket === socket
+
+    @Synchronized
+    private fun handleOpen(socket: WebSocket) {
+        if (!isCurrentSocket(socket)) {
+            socket.close(1000, "Connection no longer active")
+            return
+        }
+        Log.d(TAG, "WebSocket connected")
+        sendHello(socket)
+        updateNotification(getString(R.string.connected_waiting))
+        updateState(ServiceState.CONNECTED)
+        startPingJob()
     }
 
     private fun startPingJob() {
@@ -142,7 +160,7 @@ class AudioRelayService : Service() {
         pingJob = scope.launch {
             sendPing()
             while (isActive) {
-                delay(15_000)
+                delay(APP_PING_INTERVAL_MS)
                 sendPing()
             }
         }
@@ -274,7 +292,9 @@ class AudioRelayService : Service() {
         webSocket?.send(ping.toString())
     }
 
-    private fun handleDisconnect() {
+    @Synchronized
+    private fun handleDisconnect(socket: WebSocket) {
+        if (!isCurrentSocket(socket)) return
         if (!isRunning.compareAndSet(true, false)) return
 
         pingJob?.cancel()
@@ -294,6 +314,7 @@ class AudioRelayService : Service() {
             }
         } else {
             releaseWakeLock()
+            releaseWifiLock()
             updateState(ServiceState.DISCONNECTED)
             updateNotification(getString(R.string.disconnected))
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -301,6 +322,7 @@ class AudioRelayService : Service() {
         }
     }
 
+    @Synchronized
     fun stop() {
         shouldReconnect = false
         pingJob?.cancel()
@@ -311,6 +333,7 @@ class AudioRelayService : Service() {
         audioTrack?.release()
         audioTrack = null
         releaseWakeLock()
+        releaseWifiLock()
         updateState(ServiceState.DISCONNECTED)
     }
 
@@ -320,6 +343,7 @@ class AudioRelayService : Service() {
     fun getAvgLatency(): Float = latencySamples.average().toFloat()
 
     private fun registerNetworkCallback() {
+        if (networkCallback != null) return
         val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
         val request = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
@@ -357,6 +381,11 @@ class AudioRelayService : Service() {
     }
 
     private fun acquireWakeLock() {
+        val existing = wakeLock
+        if (existing != null) {
+            if (!existing.isHeld) existing.acquire(24 * 60 * 60 * 1000L)
+            return
+        }
         val pm = getSystemService(POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK,
@@ -371,6 +400,25 @@ class AudioRelayService : Service() {
             if (it.isHeld) it.release()
         }
         wakeLock = null
+    }
+
+    @Suppress("DEPRECATION")
+    private fun acquireWifiLock() {
+        if (wifiLock?.isHeld == true) return
+        val manager = applicationContext.getSystemService(WIFI_SERVICE) as WifiManager
+        wifiLock = manager.createWifiLock(
+            WifiManager.WIFI_MODE_FULL_HIGH_PERF,
+            "AudioRelay::StreamingWifiLock"
+        ).apply {
+            acquire()
+        }
+    }
+
+    private fun releaseWifiLock() {
+        wifiLock?.let {
+            if (it.isHeld) it.release()
+        }
+        wifiLock = null
     }
 
     private fun buildNotification(text: String): Notification {
@@ -416,9 +464,8 @@ class AudioRelayService : Service() {
 
     override fun onDestroy() {
         instance = null
-        shouldReconnect = false
-        unregisterNetworkCallback()
         stop()
+        scope.cancel()
         super.onDestroy()
     }
 
@@ -433,6 +480,7 @@ class AudioRelayService : Service() {
         const val ACTION_STOP = "com.audiorelay.STOP"
         private const val EXTRA_HOST = "host"
         private const val EXTRA_PORT = "port"
+        private const val APP_PING_INTERVAL_MS = 5_000L
         private const val SAMPLE_RATE = 44100
         private const val CHANNELS = 1
 
