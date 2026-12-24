@@ -7,6 +7,7 @@ A cross-platform Android client for streaming PC audio to your phone.
 - **Foreground Service**: Prevents Android from killing the app when screen off or in background
 - **Wake Lock**: Keeps CPU alive during audio streaming
 - **Wi-Fi Lock**: Requests a high-performance Wi-Fi connection while connected or reconnecting
+- **Heartbeat**: Sends application-level keepalives every five seconds, including during silent periods
 - **Real-time Audio**: Uses AudioTrack for low-latency PCM audio playback
 - **WebSocket Protocol**: Compatible with the Rust server (`audio-relay-rs`)
 - **Material Design 3**: Modern UI with audio visualizer

@@ -160,7 +160,7 @@ class AudioRelayService : Service() {
         pingJob = scope.launch {
             sendPing()
             while (isActive) {
-                delay(15_000)
+                delay(APP_PING_INTERVAL_MS)
                 sendPing()
             }
         }
@@ -480,6 +480,7 @@ class AudioRelayService : Service() {
         const val ACTION_STOP = "com.audiorelay.STOP"
         private const val EXTRA_HOST = "host"
         private const val EXTRA_PORT = "port"
+        private const val APP_PING_INTERVAL_MS = 5_000L
         private const val SAMPLE_RATE = 44100
         private const val CHANNELS = 1
 
