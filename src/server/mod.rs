@@ -128,7 +128,7 @@ pub async fn run_server(host: &str, port: u16, web_port: u16) -> Result<()> {
     let server_clients = state.clients.clone();
     let state_for_accept = state.clone();
 
-    let server_handle = tokio::spawn(async move {
+    let mut server_handle = tokio::spawn(async move {
         loop {
             tokio::select! {
                 accept = listener.accept() => {
@@ -153,13 +153,23 @@ pub async fn run_server(host: &str, port: u16, web_port: u16) -> Result<()> {
         }
     });
 
-    let (mut capture,relay_handle) = start_audio_capture(&state).await?;
+    let (mut capture, mut relay_handle) = start_audio_capture(&state).await?;
 
-    server_handle.await?;
-    log::info!("Waiting to clean the capture instance");
-    relay_handle.abort();
+    let result = tokio::select! {
+        result = &mut server_handle => {
+            relay_handle.abort();
+            result.map_err(anyhow::Error::from)
+        }
+        result = &mut relay_handle => {
+            server_handle.abort();
+            match result {
+                Ok(()) => Err(anyhow::anyhow!("Audio capture stopped unexpectedly")),
+                Err(e) => Err(e.into()),
+            }
+        }
+    };
     capture.abort().await;
-    Ok(())
+    result
 }
 
 #[cfg(presure_rate)]
@@ -188,6 +198,12 @@ async fn start_audio_capture(state: &AppState) -> Result<(AudioCapture,JoinHandl
     let (audio_tx, mut audio_rx) = tokio::sync::mpsc::channel::<(u32, Vec<u8>)>(200);
     let broadcast_tx = state.broadcast_tx.clone();
 
+    #[cfg(target_os = "linux")]
+    let capture = AudioCapture::new_loopback(
+        audio_tx,
+        ACTUAL_SAMPLE_RATE.load(std::sync::atomic::Ordering::Relaxed),
+    )?;
+    #[cfg(not(target_os = "linux"))]
     let capture = AudioCapture::new(audio_tx)?;
     #[cfg(presure_rate)]
     let mut presure_rate =

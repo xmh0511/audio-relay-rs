@@ -101,6 +101,8 @@ pub struct AudioCapture {
     stop_flag: Arc<std::sync::atomic::AtomicBool>,
     stopped_rx: Option<oneshot::Receiver<()>>,
     _handle: Option<std::thread::JoinHandle<()>>,
+    #[cfg(target_os = "linux")]
+    loopback_process: Option<Arc<std::sync::Mutex<std::process::Child>>>,
 }
 
 impl AudioCapture {
@@ -122,12 +124,106 @@ impl AudioCapture {
             stop_flag,
             stopped_rx: Some(stopped_rx),
             _handle: Some(handle),
+            #[cfg(target_os = "linux")]
+            loopback_process: None,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn new_loopback(tx: mpsc::Sender<(u32, Vec<u8>)>, sample_rate: u32) -> Result<Self> {
+        use anyhow::{bail, Context};
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+
+        let output = Command::new("pactl")
+            .arg("get-default-sink")
+            .output()
+            .context("Failed to run pactl; install PulseAudio utilities")?;
+        if !output.status.success() {
+            bail!(
+                "Failed to get the default PulseAudio sink: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        let sink = std::str::from_utf8(&output.stdout)
+            .context("Default sink name is not UTF-8")?
+            .trim();
+        if sink.is_empty() {
+            bail!("PulseAudio returned an empty default sink name");
+        }
+        let source = format!("{sink}.monitor");
+        let mut child = Command::new("parec")
+            .args([
+                "--raw",
+                "--format=s16le",
+                "--channels=1",
+                &format!("--rate={sample_rate}"),
+                &format!("--device={source}"),
+                "--latency-msec=20",
+            ])
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("Failed to run parec; install PulseAudio utilities")?;
+        let mut stdout = child.stdout.take().context("Failed to open parec stdout")?;
+        let process = Arc::new(std::sync::Mutex::new(child));
+        let thread_process = process.clone();
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop_flag.clone();
+        let (stopped_tx, stopped_rx) = oneshot::channel();
+        let handle = match std::thread::Builder::new()
+            .name("audio-loopback".to_string())
+            .spawn(move || {
+                let _notifier = StopNotifier::new(stopped_tx);
+                let mut data = vec![0; (sample_rate as usize / 50).max(1) * 2];
+                while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Err(e) = stdout.read_exact(&mut data) {
+                        if !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                            log::error!("Loopback capture stopped: {}", e);
+                        }
+                        break;
+                    }
+                    match tx.try_send((sample_rate, data.clone())) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            log::warn!("Audio channel full, dropping frame");
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                    }
+                }
+                let mut child = thread_process.lock().unwrap();
+                if let Err(e) = child.kill() {
+                    log::debug!("Could not stop loopback process: {}", e);
+                }
+                if let Err(e) = child.wait() {
+                    log::warn!("Could not reap loopback process: {}", e);
+                }
+            }) {
+            Ok(handle) => handle,
+            Err(e) => {
+                let mut child = process.lock().unwrap();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.into());
+            }
+        };
+        log::info!("Capturing output monitor {} at {}Hz, mono", source, sample_rate);
+        Ok(Self {
+            stop_flag,
+            stopped_rx: Some(stopped_rx),
+            _handle: Some(handle),
+            loopback_process: Some(process),
         })
     }
 
     pub async fn abort(&mut self) {
         self.stop_flag
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(target_os = "linux")]
+        if let Some(process) = &self.loopback_process {
+            if let Err(e) = process.lock().unwrap().kill() {
+                log::debug!("Could not stop loopback process: {}", e);
+            }
+        }
         if let Some(rx) = self.stopped_rx.take() {
             let _ = rx.await;
         }
@@ -462,7 +558,7 @@ fn capture_cpal(
         match raw_rx.recv_timeout(std::time::Duration::from_millis(100)) {
             Ok(float_data) => {
                 pcm_output.clear();
-                float_to_i16_bytes(&float_data, &mut pcm_output);
+                float_to_i16_bytes(&float_data, channels, &mut pcm_output);
                 if tx.try_send((device_rate, pcm_output.clone())).is_err() {
                     log::warn!("Audio channel full, dropping frame");
                 }
@@ -478,11 +574,30 @@ fn capture_cpal(
 }
 
 #[cfg(not(target_os = "windows"))]
-fn float_to_i16_bytes(samples: &[f32], output: &mut Vec<u8>) {
-    output.reserve(samples.len() * 2 - output.len());
-    for &s in samples {
-        let clamped = s.clamp(-1.0, 1.0);
+fn float_to_i16_bytes(samples: &[f32], channels: usize, output: &mut Vec<u8>) {
+    for frame in samples.chunks_exact(channels) {
+        let mixed = frame.iter().sum::<f32>() / channels as f32;
+        let clamped = mixed.clamp(-1.0, 1.0);
         let val = (clamped * i16::MAX as f32) as i16;
         output.extend_from_slice(&val.to_le_bytes());
+    }
+}
+
+#[cfg(all(test, not(target_os = "windows")))]
+mod tests {
+    use super::float_to_i16_bytes;
+
+    #[test]
+    fn downmixes_interleaved_channels_to_mono_frames() {
+        let mut output = Vec::new();
+        float_to_i16_bytes(&[1.0, -1.0, 0.5, 0.5], 2, &mut output);
+        assert_eq!(output, [0, 0, 255, 63]);
+    }
+
+    #[test]
+    fn preserves_mono_and_clamps_samples() {
+        let mut output = Vec::new();
+        float_to_i16_bytes(&[-2.0, 0.0, 2.0], 1, &mut output);
+        assert_eq!(output, [1, 128, 0, 0, 255, 127]);
     }
 }

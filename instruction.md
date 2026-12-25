@@ -5,7 +5,7 @@
 ```
                                    ┌──────────────┐
                                    │ AudioCapture  │  OS 线程（设备原生采样率）
-                                   │ (WASAPI/cpal) │
+                                   │ WASAPI/monitor│
                                    └──────┬───────┘
                                           │ mpsc (device_rate, data)
 ┌─────────────┐     WebSocket      ┌──────▼──────────────────────────┐
@@ -70,7 +70,7 @@ pub struct AudioFrame {
 - **Windows 16-bit mono**：WASAPI 原始数据本身就是 LE（见下文 WASAPI 字节序说明），直接拷贝 `raw_chunk` 作为 `send_data`
 - **Windows 16-bit stereo**：从 WASAPI LE 数据中 reinterpret 为 `&[i16]`，混音后通过 `.to_le_bytes()` 显式写入
 - **Windows 32-bit**：`convert_to_i16_pcm()` 将 f32 转换为 i16 后用 `.to_le_bytes()` 写入
-- **Linux/macOS**：`float_to_i16_bytes()` 将 cpal f32 转换为 i16 后用 `.to_le_bytes()` 写入
+- **Linux 服务端**：`parec` 输出单声道 i16 LE；Linux 客户端及 macOS 的 cpal 采集将 f32 混音并转换为 i16 LE
 - **重采样路径**：`AudioResampler::resample()` 输出 `Vec<i16>`，发送前通过 `.to_le_bytes()` 转为 LE 字节
 
 所有分支最终输出的 `send_data` 都是 i16 LE 格式，因此接收端（Android/PC）可直接使用，无需字节序转换。
@@ -84,7 +84,8 @@ pub struct AudioFrame {
 | 平台 | API | 原始数据格式 |
 |------|-----|-------------|
 | Windows | WASAPI (wasapi crate) | 16-bit i16 LE 或 32-bit f32 LE |
-| Linux/macOS | cpal | 32-bit f32 |
+| Linux 服务端 | PulseAudio/PipeWire monitor (`parec`) | 单声道 i16 LE |
+| Linux 客户端/macOS | cpal | 32-bit f32 |
 
 #### AudioCapture 结构
 
@@ -98,6 +99,7 @@ pub struct AudioCapture {
 
 - `detect_sample_rate()` — 启动时查询默认音频设备的原生采样率（WASAPI `get_mixformat()` / cpal `default_output_config()`），返回设备真实采样率
 - `new(tx)` — 在新 OS 线程中启动采集，只负责按设备原生采样率捕获音频，发送 `(device_rate, Vec<u8>)` 到 channel
+- `new_loopback(tx, rate)` — Linux 服务端按指定采样率采集默认输出的 monitor；停止时结束并回收 `parec` 进程
 - `abort()` — 设置 stop_flag 并等待线程安全退出（stop + wait_stopped 合一）
 
 采集线程**不做任何重采样**，始终以设备原生采样率输出。重采样由 server 端的 Relay Task 完成。
@@ -142,10 +144,12 @@ let i16_slice = unsafe {
 
 #### Linux/macOS 路径 (`capture_cpal`)
 
-cpal 回调提供 `&[f32]` 数据：
+Linux 服务端使用 `pactl` 查询默认输出，并通过 `parec` 采集其 monitor，
+以单声道 PCM 发送；启动时需要 PulseAudio 或 PipeWire Pulse 兼容服务。
+Linux 命令行客户端及 macOS 仍使用 cpal 输入设备。cpal 回调提供 `&[f32]` 数据：
 
 1. 通过 `sync_channel` 从回调线程传递到采集循环
-2. `float_to_i16_bytes()` 将 f32 转换为 i16 LE 字节
+2. `float_to_i16_bytes()` 将多声道混为单声道并转换为 i16 LE 字节
 3. 后续处理与 Windows 一致
 
 ---
