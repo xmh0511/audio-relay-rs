@@ -162,6 +162,16 @@ cd android-client
 ### 自动构建
 
 推送到 GitHub 后，Actions 会自动构建所有平台的产物。
+推送 `v*` 标签后，Release 包含 Windows x64、Linux x64（glibc 和静态 musl）
+及 macOS x64 / Apple Silicon 的服务端压缩包，以及 Android APK。
+Linux musl 二进制静态链接 libc 和 ALSA，但运行时仍需要系统音频配置；
+静态 musl 程序不能动态加载 ALSA 外部插件。
+Linux 服务端还需要上文所述的 `pactl`、`parec` 和 PulseAudio 兼容服务。
+macOS 采集的是默认输入设备；如需采集系统播放声音，需要配置回环音频设备。
+
+musl 包含 ALSA 1.2.13 的 LGPL 许可证；其源码可从
+<https://archive.ubuntu.com/ubuntu/pool/main/a/alsa-lib/alsa-lib_1.2.13.orig.tar.bz2> 获取。
+可使用 `.github/workflows/build.yml` 中的 musl 构建步骤，以修改后的 ALSA 源码重新构建并链接本项目。
 
 ## 常见问题
 
