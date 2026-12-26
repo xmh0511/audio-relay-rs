@@ -25,6 +25,11 @@ cargo run --release -- server
 cargo run --release -- server -p 9090
 ```
 
+Linux 服务端需要运行 PulseAudio 或 PipeWire 的 PulseAudio 兼容服务，以及
+`pactl` 和 `parec` 命令（例如 Debian/Ubuntu 的 `pulseaudio-utils` 包）。
+服务端采集启动时默认输出设备的 monitor，不会采集默认麦克风；更换默认输出设备后需重启服务端。
+Linux 命令行客户端的 `mic` 模式仍使用默认输入设备。
+
 ### 2. 安装 Android 客户端
 
 编译 Android 客户端：
@@ -79,7 +84,7 @@ audio-relay-rs/
 │   ├── main.rs                  # CLI 入口
 │   ├── protocol/mod.rs          # 通信协议（JSON 控制帧 + 二进制音频帧）
 │   ├── audio/
-│   │   ├── capture.rs           # 音频采集（WASAPI/cpal，设备原生采样率输出）
+│   │   ├── capture.rs           # 音频采集（WASAPI、Linux monitor、cpal）
 │   │   ├── playback.rs          # 音频播放（cpal + crossbeam-channel）
 │   │   └── resampler.rs         # 采样率转换（rubato SincFixedIn + 可复用缓冲区）
 │   ├── server/
@@ -100,7 +105,8 @@ audio-relay-rs/
 |------|------|
 | 服务端 | Rust + tokio + tungstenite + cpal |
 | Windows 音频采集 | WASAPI (wasapi crate) |
-| 跨平台音频采集/播放 | cpal |
+| Linux 服务端音频采集 | PulseAudio/PipeWire monitor（pactl + parec） |
+| 其他音频采集/播放 | cpal |
 | 重采样 | rubato (SincFixedIn) |
 | 播放回调通道 | crossbeam-channel |
 | Android 客户端 | Kotlin + Jetpack Compose + OkHttp + AudioTrack |
@@ -156,6 +162,16 @@ cd android-client
 ### 自动构建
 
 推送到 GitHub 后，Actions 会自动构建所有平台的产物。
+推送 `v*` 标签后，Release 包含 Windows x64、Linux x64（glibc 和静态 musl）
+及 macOS x64 / Apple Silicon 的服务端压缩包，以及 Android APK。
+Linux musl 二进制静态链接 libc 和 ALSA，但运行时仍需要系统音频配置；
+静态 musl 程序不能动态加载 ALSA 外部插件。
+Linux 服务端还需要上文所述的 `pactl`、`parec` 和 PulseAudio 兼容服务。
+macOS 采集的是默认输入设备；如需采集系统播放声音，需要配置回环音频设备。
+
+musl 包含 ALSA 1.2.13 的 LGPL 许可证；其源码可从
+<https://archive.ubuntu.com/ubuntu/pool/main/a/alsa-lib/alsa-lib_1.2.13.orig.tar.bz2> 获取。
+可使用 `.github/workflows/build.yml` 中的 musl 构建步骤，以修改后的 ALSA 源码重新构建并链接本项目。
 
 ## 常见问题
 
@@ -163,9 +179,10 @@ cd android-client
 - 确认 PC 防火墙允许 8080 端口
 - 确认手机和 PC 在同一局域网
 - 检查 PC 端是否有音频正在播放
+- Linux 上检查 `pactl get-default-sink` 和服务端日志中的 monitor 设备；安装 `pulseaudio-utils` 并确认 PulseAudio 兼容服务正在运行
 
 **Q: 音频有延迟？**
-- 局域网延迟通常 < 50ms
+- 客户端显示的 Ping 往返时间包括消息排队时间，并不等于音频端到端延迟
 - 可通过 Web 管理界面（http://localhost:8081）实时调整采样率，无需重启
 
 **Q: Android 后台被杀死？**

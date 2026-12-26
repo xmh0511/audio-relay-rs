@@ -19,6 +19,8 @@ import android.provider.Settings
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import okhttp3.*
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -26,7 +28,6 @@ import org.json.JSONObject
 
 class AudioRelayService : Service() {
 
-    private var audioTrack: AudioTrack? = null
     private var webSocket: WebSocket? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -38,6 +39,8 @@ class AudioRelayService : Service() {
     private var connectHost = ""
     private var connectPort = 8080
     private var pingJob: Job? = null
+    private var playbackJob: Job? = null
+    @Volatile private var audioFrames: Channel<AudioFrame>? = null
 
     var onStateChanged: ((ServiceState) -> Unit)? = null
     var onAudioLevel: ((Float) -> Unit)? = null
@@ -45,7 +48,7 @@ class AudioRelayService : Service() {
 
     private var currentState = ServiceState.DISCONNECTED
     private var latencySamples = mutableListOf<Float>()
-    private var currentSampleRate = SAMPLE_RATE
+    private data class AudioFrame(val sampleRate: Int, val data: ByteArray)
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -115,7 +118,7 @@ class AudioRelayService : Service() {
             override fun onMessage(webSocket: WebSocket, bytes: okio.ByteString) {
                 if (!isCurrentSocket(webSocket)) return
                 try {
-                    handleBinaryMessage(bytes)
+                    handleBinaryMessage(webSocket, bytes)
                 } catch (e: Exception) {
                     Log.e(TAG, "Error parsing binary message: ${e.message}", e)
                 }
@@ -149,6 +152,7 @@ class AudioRelayService : Service() {
             return
         }
         Log.d(TAG, "WebSocket connected")
+        startPlayback(socket)
         sendHello(socket)
         updateNotification(getString(R.string.connected_waiting))
         updateState(ServiceState.CONNECTED)
@@ -189,8 +193,6 @@ class AudioRelayService : Service() {
                 val sessionId = ack.optString("session_id", "")
                 val serverSampleRate = ack.optInt("sample_rate", SAMPLE_RATE)
                 Log.d(TAG, "HelloAck: session=$sessionId, rate=$serverSampleRate")
-                currentSampleRate = serverSampleRate
-                initAudioTrack(serverSampleRate)
                 updateNotification(getString(R.string.notification_text))
                 updateState(ServiceState.STREAMING)
             }
@@ -219,34 +221,26 @@ class AudioRelayService : Service() {
         }
     }
 
-    private fun handleBinaryMessage(bytes: okio.ByteString) {
+    @Synchronized
+    private fun handleBinaryMessage(socket: WebSocket, bytes: okio.ByteString) {
+        if (!isCurrentSocket(socket)) return
         val buffer = bytes.toByteArray()
         if (buffer.size < 20) return
 
-        val sequence = java.nio.ByteBuffer.wrap(buffer, 0, 8).order(java.nio.ByteOrder.LITTLE_ENDIAN).long
-        val timestamp = java.nio.ByteBuffer.wrap(buffer, 8, 8).order(java.nio.ByteOrder.LITTLE_ENDIAN).long
         val sampleRate = java.nio.ByteBuffer.wrap(buffer, 16, 4).order(java.nio.ByteOrder.LITTLE_ENDIAN).int
         val pcmData = buffer.copyOfRange(20, buffer.size)
-
-        if (sampleRate != currentSampleRate) {
-            Log.d(TAG, "Sample rate changed: ${currentSampleRate}Hz -> ${sampleRate}Hz")
-            currentSampleRate = sampleRate
-            initAudioTrack(sampleRate)
-        }
-
-        playBinaryAudio(pcmData, sequence)
+        if (pcmData.isNotEmpty()) audioFrames?.trySend(AudioFrame(sampleRate, pcmData))
     }
 
-    private fun initAudioTrack(serverSampleRate: Int) {
-        audioTrack?.release()
-
+    private fun initAudioTrack(serverSampleRate: Int): AudioTrack {
         val channelConfig = AudioFormat.CHANNEL_OUT_MONO
 
         val bufferSize = AudioTrack.getMinBufferSize(
             serverSampleRate, channelConfig, AudioFormat.ENCODING_PCM_16BIT
         ) * 4
+        require(bufferSize > 0) { "Unsupported audio sample rate: $serverSampleRate" }
 
-        audioTrack = AudioTrack.Builder()
+        val track = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -264,23 +258,62 @@ class AudioRelayService : Service() {
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
 
-        audioTrack?.play()
+        track.play()
         Log.d(TAG, "AudioTrack initialized: ${serverSampleRate}Hz, buffer=$bufferSize")
+        return track
     }
 
-    private fun playBinaryAudio(bytes: ByteArray, sequence: Long) {
-        try {
-            audioTrack?.write(bytes, 0, bytes.size)
-
-            var sum = 0L
-            for (b in bytes) {
-                sum += kotlin.math.abs(b.toInt())
+    private fun startPlayback(socket: WebSocket) {
+        val frames = Channel<AudioFrame>(capacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        audioFrames = frames
+        playbackJob = scope.launch {
+            var track: AudioTrack? = null
+            var sampleRate = 0
+            try {
+                for (frame in frames) {
+                    if (frame.sampleRate != sampleRate || track == null) {
+                        track?.release()
+                        track = null
+                        track = initAudioTrack(frame.sampleRate)
+                        sampleRate = frame.sampleRate
+                    }
+                    val currentTrack = checkNotNull(track)
+                    var offset = 0
+                    while (offset < frame.data.size) {
+                        ensureActive()
+                        val written = currentTrack.write(
+                            frame.data, offset, frame.data.size - offset, AudioTrack.WRITE_NON_BLOCKING
+                        )
+                        check(written >= 0) { "AudioTrack write failed: $written" }
+                        if (written == 0) {
+                            delay(5)
+                        } else {
+                            offset += written
+                        }
+                    }
+                    var sum = 0L
+                    for (b in frame.data) {
+                        sum += kotlin.math.abs(b.toInt())
+                    }
+                    val level = (sum.toFloat() / frame.data.size / 128f).coerceIn(0f, 1f)
+                    onAudioLevel?.invoke(level)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Audio playback failed", e)
+                if (isCurrentSocket(socket)) socket.cancel()
+            } finally {
+                track?.release()
             }
-            val level = (sum.toFloat() / bytes.size / 128f).coerceIn(0f, 1f)
-            onAudioLevel?.invoke(level)
-        } catch (e: Exception) {
-            Log.e(TAG, "Error playing audio: ${e.message}", e)
         }
+    }
+
+    private fun stopPlayback() {
+        audioFrames?.cancel()
+        audioFrames = null
+        playbackJob?.cancel()
+        playbackJob = null
     }
 
     fun sendPing() {
@@ -299,8 +332,7 @@ class AudioRelayService : Service() {
 
         pingJob?.cancel()
         webSocket = null
-        audioTrack?.release()
-        audioTrack = null
+        stopPlayback()
 
         if (shouldReconnect) {
             Log.d(TAG, "Connection lost, reconnecting in 3s...")
@@ -330,8 +362,7 @@ class AudioRelayService : Service() {
         webSocket?.close(1000, "Client disconnect")
         webSocket = null
         isRunning.set(false)
-        audioTrack?.release()
-        audioTrack = null
+        stopPlayback()
         releaseWakeLock()
         releaseWifiLock()
         updateState(ServiceState.DISCONNECTED)
